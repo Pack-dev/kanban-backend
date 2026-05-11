@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.local
+data/
+bin/
+*.db
+*.db-shm
+*.db-wal
+README.md
+Dockerfile
+.dockerignore
