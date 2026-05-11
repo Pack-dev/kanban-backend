@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/hpktechnology/workshop-claude-todo-list/backend/internal/models"
 )
@@ -16,7 +18,7 @@ func GetCard(conn *sql.DB, userID, cardID int64) (*models.Card, error) {
 		   FROM cards cd
 		   JOIN "columns" col ON col.id = cd.column_id
 		   JOIN boards b      ON b.id = col.board_id
-		  WHERE cd.id = ? AND b.user_id = ?`, cardID, userID,
+		  WHERE cd.id = $1 AND b.user_id = $2`, cardID, userID,
 	).Scan(&c.ID, &c.ColumnID, &c.Title, &c.Description, &c.DueDate, &c.Position, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -34,15 +36,12 @@ func CreateCard(conn *sql.DB, userID, columnID int64, title string, position flo
 		return nil, err
 	}
 	now := nowISO()
-	res, err := conn.Exec(
+	var id int64
+	if err := conn.QueryRow(
 		`INSERT INTO cards (column_id, title, description, due_date, position, created_at, updated_at)
-		 VALUES (?, ?, '', NULL, ?, ?, ?)`,
-		columnID, title, position, now, now)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+		 VALUES ($1, $2, '', NULL, $3, $4, $5)
+		 RETURNING id`,
+		columnID, title, position, now, now).Scan(&id); err != nil {
 		return nil, err
 	}
 	return &models.Card{
@@ -79,12 +78,10 @@ func UpdateCard(conn *sql.DB, userID, cardID int64, patch CardPatch) (*models.Ca
 
 	if patch.ColumnID != nil {
 		if *patch.ColumnID != card.ColumnID {
-			// Look up the target column scoped to the user.
 			target, err := GetColumn(conn, userID, *patch.ColumnID)
 			if err != nil {
 				return nil, err
 			}
-			// And the card's current column (to compare board_id).
 			current, err := GetColumn(conn, userID, card.ColumnID)
 			if err != nil {
 				return nil, err
@@ -96,37 +93,30 @@ func UpdateCard(conn *sql.DB, userID, cardID int64, patch CardPatch) (*models.Ca
 	}
 
 	now := nowISO()
-	// Build the UPDATE dynamically. We always bump updated_at so callers can
-	// rely on it monotonically advancing.
-	sets := []string{"updated_at = ?"}
-	args := []any{now}
+	sb := newSetBuilder()
+	sb.add("updated_at", now)
 	if patch.Title != nil {
-		sets = append(sets, "title = ?")
-		args = append(args, *patch.Title)
+		sb.add("title", *patch.Title)
 	}
 	if patch.Description != nil {
-		sets = append(sets, "description = ?")
-		args = append(args, *patch.Description)
+		sb.add("description", *patch.Description)
 	}
 	if patch.HasDueDate {
-		sets = append(sets, "due_date = ?")
 		if patch.DueDate == nil {
-			args = append(args, nil)
+			sb.add("due_date", nil)
 		} else {
-			args = append(args, *patch.DueDate)
+			sb.add("due_date", *patch.DueDate)
 		}
 	}
 	if patch.Position != nil {
-		sets = append(sets, "position = ?")
-		args = append(args, *patch.Position)
+		sb.add("position", *patch.Position)
 	}
 	if patch.ColumnID != nil {
-		sets = append(sets, "column_id = ?")
-		args = append(args, *patch.ColumnID)
+		sb.add("column_id", *patch.ColumnID)
 	}
 
-	query := `UPDATE cards SET ` + joinSets(sets) + ` WHERE id = ?`
-	args = append(args, cardID)
+	query := fmt.Sprintf(`UPDATE cards SET %s WHERE id = $%d`, sb.clause(), sb.nextIdx())
+	args := append(sb.args, cardID)
 	if _, err := conn.Exec(query, args...); err != nil {
 		return nil, err
 	}
@@ -138,19 +128,28 @@ func DeleteCard(conn *sql.DB, userID, cardID int64) error {
 	if _, err := GetCard(conn, userID, cardID); err != nil {
 		return err
 	}
-	if _, err := conn.Exec(`DELETE FROM cards WHERE id = ?`, cardID); err != nil {
+	if _, err := conn.Exec(`DELETE FROM cards WHERE id = $1`, cardID); err != nil {
 		return err
 	}
 	return nil
 }
 
-func joinSets(parts []string) string {
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += ", "
-		}
-		out += p
-	}
-	return out
+// setBuilder accumulates `col = $N` clauses for dynamic Postgres UPDATEs. The
+// Nth call to add() gets $N as its placeholder; clause() joins them with ", "
+// and nextIdx() returns the position for the next placeholder (typically the
+// WHERE clause's id binding).
+type setBuilder struct {
+	parts []string
+	args  []any
 }
+
+func newSetBuilder() *setBuilder { return &setBuilder{} }
+
+func (s *setBuilder) add(col string, val any) {
+	s.args = append(s.args, val)
+	s.parts = append(s.parts, fmt.Sprintf("%s = $%d", col, len(s.args)))
+}
+
+func (s *setBuilder) clause() string { return strings.Join(s.parts, ", ") }
+
+func (s *setBuilder) nextIdx() int { return len(s.args) + 1 }

@@ -20,7 +20,7 @@ func ListBoards(conn *sql.DB, userID int64) ([]models.Board, error) {
 	rows, err := conn.Query(
 		`SELECT id, user_id, name, position, created_at, updated_at
 		   FROM boards
-		  WHERE user_id = ?
+		  WHERE user_id = $1
 		  ORDER BY position ASC, id ASC`, userID)
 	if err != nil {
 		return nil, err
@@ -41,7 +41,7 @@ func ListBoards(conn *sql.DB, userID int64) ([]models.Board, error) {
 // (defaulting to 1.0 if the user has no boards yet).
 func CreateBoard(conn *sql.DB, userID int64, name string) (*models.Board, error) {
 	var maxPos sql.NullFloat64
-	if err := conn.QueryRow(`SELECT MAX(position) FROM boards WHERE user_id = ?`, userID).Scan(&maxPos); err != nil {
+	if err := conn.QueryRow(`SELECT MAX(position) FROM boards WHERE user_id = $1`, userID).Scan(&maxPos); err != nil {
 		return nil, err
 	}
 	pos := 1.0
@@ -49,15 +49,12 @@ func CreateBoard(conn *sql.DB, userID int64, name string) (*models.Board, error)
 		pos = maxPos.Float64 + 1.0
 	}
 	now := nowISO()
-	res, err := conn.Exec(
+	var id int64
+	if err := conn.QueryRow(
 		`INSERT INTO boards (user_id, name, position, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		userID, name, pos, now, now)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+		 VALUES ($1, $2, $3, $4, $5)
+		 RETURNING id`,
+		userID, name, pos, now, now).Scan(&id); err != nil {
 		return nil, err
 	}
 	return &models.Board{
@@ -77,7 +74,7 @@ func GetBoard(conn *sql.DB, userID, boardID int64) (*models.Board, error) {
 	err := conn.QueryRow(
 		`SELECT id, user_id, name, position, created_at, updated_at
 		   FROM boards
-		  WHERE id = ? AND user_id = ?`, boardID, userID,
+		  WHERE id = $1 AND user_id = $2`, boardID, userID,
 	).Scan(&b.ID, &b.UserID, &b.Name, &b.Position, &b.CreatedAt, &b.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -96,26 +93,25 @@ func UpdateBoard(conn *sql.DB, userID, boardID int64, name *string, position *fl
 		return nil, err
 	}
 	now := nowISO()
-	// Build a dynamic UPDATE. Two fields means at most three branches.
 	switch {
 	case name != nil && position != nil:
 		if _, err := conn.Exec(
-			`UPDATE boards SET name = ?, position = ?, updated_at = ?
-			  WHERE id = ? AND user_id = ?`,
+			`UPDATE boards SET name = $1, position = $2, updated_at = $3
+			  WHERE id = $4 AND user_id = $5`,
 			*name, *position, now, boardID, userID); err != nil {
 			return nil, err
 		}
 	case name != nil:
 		if _, err := conn.Exec(
-			`UPDATE boards SET name = ?, updated_at = ?
-			  WHERE id = ? AND user_id = ?`,
+			`UPDATE boards SET name = $1, updated_at = $2
+			  WHERE id = $3 AND user_id = $4`,
 			*name, now, boardID, userID); err != nil {
 			return nil, err
 		}
 	case position != nil:
 		if _, err := conn.Exec(
-			`UPDATE boards SET position = ?, updated_at = ?
-			  WHERE id = ? AND user_id = ?`,
+			`UPDATE boards SET position = $1, updated_at = $2
+			  WHERE id = $3 AND user_id = $4`,
 			*position, now, boardID, userID); err != nil {
 			return nil, err
 		}
@@ -127,7 +123,7 @@ func UpdateBoard(conn *sql.DB, userID, boardID int64, name *string, position *fl
 // labels / checklist items. ErrNotFound on missing-or-foreign.
 func DeleteBoard(conn *sql.DB, userID, boardID int64) error {
 	res, err := conn.Exec(
-		`DELETE FROM boards WHERE id = ? AND user_id = ?`, boardID, userID)
+		`DELETE FROM boards WHERE id = $1 AND user_id = $2`, boardID, userID)
 	if err != nil {
 		return err
 	}
@@ -162,9 +158,9 @@ type HydratedCard struct {
 }
 
 // GetHydratedBoard returns the full nested board+columns+cards tree for the
-// given board, scoped to userID. Cards now include their attached labels and
-// checklist items (T4.3). The board-level `labels` is the full list of labels
-// defined on the board, regardless of attachment.
+// given board, scoped to userID. Cards include their attached labels and
+// checklist items. The board-level `labels` is the full list of labels defined
+// on the board, regardless of attachment.
 func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, error) {
 	board, err := GetBoard(conn, userID, boardID)
 	if err != nil {
@@ -174,7 +170,7 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 	colRows, err := conn.Query(
 		`SELECT id, board_id, name, position, created_at, updated_at
 		   FROM "columns"
-		  WHERE board_id = ?
+		  WHERE board_id = $1
 		  ORDER BY position ASC, id ASC`, boardID)
 	if err != nil {
 		return nil, err
@@ -195,8 +191,6 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 		return nil, err
 	}
 
-	// cardIndex points from card_id -> (column index, card index in that column)
-	// so we can splice labels/checklist into the right slot after the bulk reads.
 	type cardLoc struct{ col, card int }
 	cardIndex := map[int64]cardLoc{}
 
@@ -205,7 +199,7 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 			`SELECT c.id, c.column_id, c.title, c.description, c.due_date, c.position, c.created_at, c.updated_at
 			   FROM cards c
 			   JOIN "columns" col ON col.id = c.column_id
-			  WHERE col.board_id = ?
+			  WHERE col.board_id = $1
 			  ORDER BY c.position ASC, c.id ASC`, boardID)
 		if err != nil {
 			return nil, err
@@ -232,12 +226,12 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 		}
 	}
 
-	// Board-level labels (top-level array of all labels on this board).
+	// Board-level labels.
 	labels := make([]models.Label, 0)
 	labelRows, err := conn.Query(
 		`SELECT id, board_id, name, color, created_at
 		   FROM labels
-		  WHERE board_id = ?
+		  WHERE board_id = $1
 		  ORDER BY id ASC`, boardID)
 	if err != nil {
 		return nil, err
@@ -254,9 +248,7 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 		return nil, err
 	}
 
-	// Per-card labels (via card_labels). Only labels on this board can be
-	// attached (FK + same-board check at attach time), so we join through
-	// columns/board_id to scope the bulk read.
+	// Per-card labels.
 	if len(cardIndex) > 0 {
 		clRows, err := conn.Query(
 			`SELECT cl.card_id, l.id, l.board_id, l.name, l.color, l.created_at
@@ -264,7 +256,7 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 			   JOIN labels  l   ON l.id = cl.label_id
 			   JOIN cards   cd  ON cd.id = cl.card_id
 			   JOIN "columns" col ON col.id = cd.column_id
-			  WHERE col.board_id = ?
+			  WHERE col.board_id = $1
 			  ORDER BY l.id ASC`, boardID)
 		if err != nil {
 			return nil, err
@@ -292,7 +284,7 @@ func GetHydratedBoard(conn *sql.DB, userID, boardID int64) (*HydratedBoard, erro
 			   FROM checklist_items ci
 			   JOIN cards   cd  ON cd.id = ci.card_id
 			   JOIN "columns" col ON col.id = cd.column_id
-			  WHERE col.board_id = ?
+			  WHERE col.board_id = $1
 			  ORDER BY ci.position ASC, ci.id ASC`, boardID)
 		if err != nil {
 			return nil, err

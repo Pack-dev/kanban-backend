@@ -17,7 +17,7 @@ import (
 func main() {
 	cfg := config.Load()
 
-	conn, err := db.Open(cfg.DBPath)
+	conn, err := db.Open(cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("db: %v", err)
 	}
@@ -28,7 +28,7 @@ func main() {
 	// seeded before RBAC was introduced and every existing user defaults
 	// to the 'user' role.
 	if promote := strings.TrimSpace(strings.ToLower(os.Getenv("PROMOTE_EMAIL"))); promote != "" {
-		res, err := conn.Exec(`UPDATE users SET role = 'admin' WHERE email = ?`, promote)
+		res, err := conn.Exec(`UPDATE users SET role = 'admin' WHERE email = $1`, promote)
 		if err != nil {
 			log.Printf("PROMOTE_EMAIL: update failed: %v", err)
 		} else if n, _ := res.RowsAffected(); n > 0 {

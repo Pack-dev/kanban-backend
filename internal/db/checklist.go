@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/hpktechnology/workshop-claude-todo-list/backend/internal/models"
 )
@@ -17,7 +18,7 @@ func GetChecklistItem(conn *sql.DB, userID, itemID int64) (*models.ChecklistItem
 		   JOIN cards    cd  ON cd.id  = ci.card_id
 		   JOIN "columns" col ON col.id = cd.column_id
 		   JOIN boards   b   ON b.id   = col.board_id
-		  WHERE ci.id = ? AND b.user_id = ?`, itemID, userID,
+		  WHERE ci.id = $1 AND b.user_id = $2`, itemID, userID,
 	).Scan(&it.ID, &it.CardID, &it.Text, &it.Done, &it.Position, &it.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -34,15 +35,12 @@ func CreateChecklistItem(conn *sql.DB, userID, cardID int64, text string, positi
 		return nil, err
 	}
 	now := nowISO()
-	res, err := conn.Exec(
+	var id int64
+	if err := conn.QueryRow(
 		`INSERT INTO checklist_items (card_id, text, done, position, created_at)
-		 VALUES (?, ?, 0, ?, ?)`,
-		cardID, text, position, now)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+		 VALUES ($1, $2, 0, $3, $4)
+		 RETURNING id`,
+		cardID, text, position, now).Scan(&id); err != nil {
 		return nil, err
 	}
 	return &models.ChecklistItem{
@@ -68,27 +66,23 @@ func UpdateChecklistItem(conn *sql.DB, userID, itemID int64, patch ChecklistItem
 	if _, err := GetChecklistItem(conn, userID, itemID); err != nil {
 		return nil, err
 	}
-	sets := []string{}
-	args := []any{}
+	sb := newSetBuilder()
 	if patch.Text != nil {
-		sets = append(sets, "text = ?")
-		args = append(args, *patch.Text)
+		sb.add("text", *patch.Text)
 	}
 	if patch.Done != nil {
-		sets = append(sets, "done = ?")
-		args = append(args, *patch.Done)
+		sb.add("done", *patch.Done)
 	}
 	if patch.Position != nil {
-		sets = append(sets, "position = ?")
-		args = append(args, *patch.Position)
+		sb.add("position", *patch.Position)
 	}
-	if len(sets) == 0 {
+	if len(sb.parts) == 0 {
 		// Defensive: handler enforces the empty-body rule, but keep this
 		// honest if a future caller bypasses validation.
 		return GetChecklistItem(conn, userID, itemID)
 	}
-	query := `UPDATE checklist_items SET ` + joinSets(sets) + ` WHERE id = ?`
-	args = append(args, itemID)
+	query := fmt.Sprintf(`UPDATE checklist_items SET %s WHERE id = $%d`, sb.clause(), sb.nextIdx())
+	args := append(sb.args, itemID)
 	if _, err := conn.Exec(query, args...); err != nil {
 		return nil, err
 	}
@@ -100,7 +94,7 @@ func DeleteChecklistItem(conn *sql.DB, userID, itemID int64) error {
 	if _, err := GetChecklistItem(conn, userID, itemID); err != nil {
 		return err
 	}
-	if _, err := conn.Exec(`DELETE FROM checklist_items WHERE id = ?`, itemID); err != nil {
+	if _, err := conn.Exec(`DELETE FROM checklist_items WHERE id = $1`, itemID); err != nil {
 		return err
 	}
 	return nil
@@ -112,7 +106,7 @@ func ListChecklistForCard(conn *sql.DB, cardID int64) ([]models.ChecklistItem, e
 	rows, err := conn.Query(
 		`SELECT id, card_id, text, done, position, created_at
 		   FROM checklist_items
-		  WHERE card_id = ?
+		  WHERE card_id = $1
 		  ORDER BY position ASC, id ASC`, cardID)
 	if err != nil {
 		return nil, err

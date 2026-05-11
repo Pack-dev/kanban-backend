@@ -15,7 +15,7 @@ func GetColumn(conn *sql.DB, userID, columnID int64) (*models.Column, error) {
 		`SELECT col.id, col.board_id, col.name, col.position, col.created_at, col.updated_at
 		   FROM "columns" col
 		   JOIN boards b ON b.id = col.board_id
-		  WHERE col.id = ? AND b.user_id = ?`, columnID, userID,
+		  WHERE col.id = $1 AND b.user_id = $2`, columnID, userID,
 	).Scan(&c.ID, &c.BoardID, &c.Name, &c.Position, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -33,15 +33,12 @@ func CreateColumn(conn *sql.DB, userID, boardID int64, name string, position flo
 		return nil, err
 	}
 	now := nowISO()
-	res, err := conn.Exec(
+	var id int64
+	if err := conn.QueryRow(
 		`INSERT INTO "columns" (board_id, name, position, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		boardID, name, position, now, now)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+		 VALUES ($1, $2, $3, $4, $5)
+		 RETURNING id`,
+		boardID, name, position, now, now).Scan(&id); err != nil {
 		return nil, err
 	}
 	return &models.Column{
@@ -64,20 +61,20 @@ func UpdateColumn(conn *sql.DB, userID, columnID int64, name *string, position *
 	switch {
 	case name != nil && position != nil:
 		if _, err := conn.Exec(
-			`UPDATE "columns" SET name = ?, position = ?, updated_at = ?
-			  WHERE id = ?`, *name, *position, now, columnID); err != nil {
+			`UPDATE "columns" SET name = $1, position = $2, updated_at = $3
+			  WHERE id = $4`, *name, *position, now, columnID); err != nil {
 			return nil, err
 		}
 	case name != nil:
 		if _, err := conn.Exec(
-			`UPDATE "columns" SET name = ?, updated_at = ?
-			  WHERE id = ?`, *name, now, columnID); err != nil {
+			`UPDATE "columns" SET name = $1, updated_at = $2
+			  WHERE id = $3`, *name, now, columnID); err != nil {
 			return nil, err
 		}
 	case position != nil:
 		if _, err := conn.Exec(
-			`UPDATE "columns" SET position = ?, updated_at = ?
-			  WHERE id = ?`, *position, now, columnID); err != nil {
+			`UPDATE "columns" SET position = $1, updated_at = $2
+			  WHERE id = $3`, *position, now, columnID); err != nil {
 			return nil, err
 		}
 	}
@@ -87,13 +84,10 @@ func UpdateColumn(conn *sql.DB, userID, columnID int64, name *string, position *
 // DeleteColumn deletes a column owned (transitively) by userID. Cascade
 // removes its cards / card_labels / checklist items.
 func DeleteColumn(conn *sql.DB, userID, columnID int64) error {
-	// Pre-check ownership: a bare DELETE that joins through boards is awkward
-	// in SQLite, and GetColumn keeps the "not found vs not yours" decision in
-	// one place.
 	if _, err := GetColumn(conn, userID, columnID); err != nil {
 		return err
 	}
-	if _, err := conn.Exec(`DELETE FROM "columns" WHERE id = ?`, columnID); err != nil {
+	if _, err := conn.Exec(`DELETE FROM "columns" WHERE id = $1`, columnID); err != nil {
 		return err
 	}
 	return nil

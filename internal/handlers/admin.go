@@ -2,9 +2,8 @@ package handlers
 
 import (
 	"database/sql"
-	"errors"
 	"net/http"
-	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -16,11 +15,15 @@ type AdminHandler struct {
 }
 
 type adminUserRow struct {
-	ID         int64  `json:"id"`
-	Email      string `json:"email"`
-	Role       string `json:"role"`
-	CreatedAt  string `json:"created_at"`
-	BoardCount int    `json:"board_count"`
+	ID         int64     `json:"id"`
+	Email      string    `json:"email"`
+	Role       string    `json:"role"`
+	// users.created_at is a TIMESTAMPTZ (DEFAULT NOW()) in Postgres; pgx scans
+	// it as time.Time and we let encoding/json emit RFC3339 (ISO 8601). That's
+	// the spec's wire-format for timestamps. The other tables keep TEXT created_at
+	// because the application explicitly assigns nowISO() on INSERT.
+	CreatedAt  time.Time `json:"created_at"`
+	BoardCount int       `json:"board_count"`
 }
 
 // ListUsers returns every user in the system with a board count.
@@ -75,7 +78,7 @@ func (h *AdminHandler) SetRole(c *gin.Context) {
 		return
 	}
 
-	res, err := h.DB.Exec(`UPDATE users SET role = ? WHERE id = ?`, in.Role, targetID)
+	res, err := h.DB.Exec(`UPDATE users SET role = $1 WHERE id = $2`, in.Role, targetID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "update failed"})
 		return
@@ -101,7 +104,7 @@ func (h *AdminHandler) DeleteUser(c *gin.Context) {
 		return
 	}
 
-	res, err := h.DB.Exec(`DELETE FROM users WHERE id = ?`, targetID)
+	res, err := h.DB.Exec(`DELETE FROM users WHERE id = $1`, targetID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "delete failed"})
 		return
@@ -146,8 +149,3 @@ func (h *AdminHandler) ListBoards(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"boards": boards})
 }
-
-// Make sure these errors are surfaced for unused imports if the helpers in the
-// rest of the package change. (No-op compiler hint — does not run.)
-var _ = errors.New
-var _ = strconv.Atoi

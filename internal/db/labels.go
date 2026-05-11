@@ -32,7 +32,7 @@ func GetLabel(conn *sql.DB, userID, labelID int64) (*models.Label, error) {
 		`SELECT l.id, l.board_id, l.name, l.color, l.created_at
 		   FROM labels l
 		   JOIN boards b ON b.id = l.board_id
-		  WHERE l.id = ? AND b.user_id = ?`, labelID, userID,
+		  WHERE l.id = $1 AND b.user_id = $2`, labelID, userID,
 	).Scan(&l.ID, &l.BoardID, &l.Name, &l.Color, &l.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -53,15 +53,12 @@ func CreateLabel(conn *sql.DB, userID, boardID int64, name, color string) (*mode
 		return nil, err
 	}
 	now := nowISO()
-	res, err := conn.Exec(
+	var id int64
+	if err := conn.QueryRow(
 		`INSERT INTO labels (board_id, name, color, created_at)
-		 VALUES (?, ?, ?, ?)`,
-		boardID, name, color, now)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+		 VALUES ($1, $2, $3, $4)
+		 RETURNING id`,
+		boardID, name, color, now).Scan(&id); err != nil {
 		return nil, err
 	}
 	return &models.Label{
@@ -86,19 +83,19 @@ func UpdateLabel(conn *sql.DB, userID, labelID int64, name, color *string) (*mod
 	switch {
 	case name != nil && color != nil:
 		if _, err := conn.Exec(
-			`UPDATE labels SET name = ?, color = ? WHERE id = ?`,
+			`UPDATE labels SET name = $1, color = $2 WHERE id = $3`,
 			*name, *color, labelID); err != nil {
 			return nil, err
 		}
 	case name != nil:
 		if _, err := conn.Exec(
-			`UPDATE labels SET name = ? WHERE id = ?`,
+			`UPDATE labels SET name = $1 WHERE id = $2`,
 			*name, labelID); err != nil {
 			return nil, err
 		}
 	case color != nil:
 		if _, err := conn.Exec(
-			`UPDATE labels SET color = ? WHERE id = ?`,
+			`UPDATE labels SET color = $1 WHERE id = $2`,
 			*color, labelID); err != nil {
 			return nil, err
 		}
@@ -111,7 +108,7 @@ func DeleteLabel(conn *sql.DB, userID, labelID int64) error {
 	if _, err := GetLabel(conn, userID, labelID); err != nil {
 		return err
 	}
-	if _, err := conn.Exec(`DELETE FROM labels WHERE id = ?`, labelID); err != nil {
+	if _, err := conn.Exec(`DELETE FROM labels WHERE id = $1`, labelID); err != nil {
 		return err
 	}
 	return nil
@@ -134,8 +131,6 @@ func AttachLabel(conn *sql.DB, userID, cardID, labelID int64) error {
 	if err != nil {
 		return err
 	}
-	// Look up the card's column to compare board_ids. Both lookups are already
-	// user-scoped so this is safe.
 	col, err := GetColumn(conn, userID, card.ColumnID)
 	if err != nil {
 		return err
@@ -143,9 +138,11 @@ func AttachLabel(conn *sql.DB, userID, cardID, labelID int64) error {
 	if col.BoardID != label.BoardID {
 		return ErrNotFound
 	}
-	// INSERT OR IGNORE so a duplicate (card_id, label_id) pair is a no-op.
+	// Postgres ON CONFLICT DO NOTHING gives us the same idempotent behaviour
+	// SQLite's INSERT OR IGNORE used to provide.
 	if _, err := conn.Exec(
-		`INSERT OR IGNORE INTO card_labels (card_id, label_id) VALUES (?, ?)`,
+		`INSERT INTO card_labels (card_id, label_id) VALUES ($1, $2)
+		 ON CONFLICT DO NOTHING`,
 		cardID, labelID); err != nil {
 		return err
 	}
@@ -173,7 +170,7 @@ func DetachLabel(conn *sql.DB, userID, cardID, labelID int64) error {
 		return ErrNotFound
 	}
 	res, err := conn.Exec(
-		`DELETE FROM card_labels WHERE card_id = ? AND label_id = ?`,
+		`DELETE FROM card_labels WHERE card_id = $1 AND label_id = $2`,
 		cardID, labelID)
 	if err != nil {
 		return err
@@ -195,7 +192,7 @@ func ListLabelsForCard(conn *sql.DB, cardID int64) ([]models.Label, error) {
 		`SELECT l.id, l.board_id, l.name, l.color, l.created_at
 		   FROM labels l
 		   JOIN card_labels cl ON cl.label_id = l.id
-		  WHERE cl.card_id = ?
+		  WHERE cl.card_id = $1
 		  ORDER BY l.id ASC`, cardID)
 	if err != nil {
 		return nil, err

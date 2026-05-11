@@ -3,87 +3,83 @@ package db
 import (
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-func Open(path string) (*sql.DB, error) {
-	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create db dir: %w", err)
-		}
-	}
-
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)", path)
-	conn, err := sql.Open("sqlite", dsn)
+// Open dials the Postgres DSN (e.g. `postgres://user:pw@host:5432/dbname?sslmode=disable`)
+// and runs the idempotent migration once. Used by both prod (cmd/server) and tests.
+func Open(dsn string) (*sql.DB, error) {
+	conn, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 	if err := conn.Ping(); err != nil {
-		return nil, fmt.Errorf("ping sqlite: %w", err)
+		_ = conn.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	if err := migrate(conn); err != nil {
+	if err := Migrate(conn); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return conn, nil
 }
 
-func migrate(conn *sql.DB) error {
+// Migrate runs the idempotent DDL against conn. Exported so tests can call it
+// after pinning a search_path to an isolated schema.
+func Migrate(conn *sql.DB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS users (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			id BIGSERIAL PRIMARY KEY,
 			email TEXT UNIQUE NOT NULL,
 			password_hash TEXT NOT NULL,
 			role TEXT NOT NULL DEFAULT 'user',
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`CREATE TABLE IF NOT EXISTS boards (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			name TEXT NOT NULL,
-			position REAL NOT NULL,
+			position DOUBLE PRECISION NOT NULL,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS "columns" (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+			id BIGSERIAL PRIMARY KEY,
+			board_id BIGINT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
 			name TEXT NOT NULL,
-			position REAL NOT NULL,
+			position DOUBLE PRECISION NOT NULL,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS cards (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			column_id INTEGER NOT NULL REFERENCES "columns"(id) ON DELETE CASCADE,
+			id BIGSERIAL PRIMARY KEY,
+			column_id BIGINT NOT NULL REFERENCES "columns"(id) ON DELETE CASCADE,
 			title TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
 			due_date TEXT NULL,
-			position REAL NOT NULL,
+			position DOUBLE PRECISION NOT NULL,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS labels (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+			id BIGSERIAL PRIMARY KEY,
+			board_id BIGINT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
 			name TEXT NOT NULL,
 			color TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS card_labels (
-			card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-			label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+			card_id BIGINT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+			label_id BIGINT NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
 			PRIMARY KEY (card_id, label_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS checklist_items (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+			id BIGSERIAL PRIMARY KEY,
+			card_id BIGINT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
 			text TEXT NOT NULL,
 			done INTEGER NOT NULL DEFAULT 0,
-			position REAL NOT NULL,
+			position DOUBLE PRECISION NOT NULL,
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_boards_user_id    ON boards(user_id)`,
@@ -91,22 +87,13 @@ func migrate(conn *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_cards_column_id   ON cards(column_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_labels_board_id   ON labels(board_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_checklist_card_id ON checklist_items(card_id)`,
+		// Postgres supports `IF NOT EXISTS` on ADD COLUMN since 9.6, so we don't
+		// need the SQLite-style "duplicate column" tolerance any more.
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'`,
 	}
 	for _, s := range stmts {
 		if _, err := conn.Exec(s); err != nil {
 			return err
-		}
-	}
-	// Additive column migrations for already-existing DBs. SQLite returns
-	// "duplicate column name" if the column already exists — treat as a no-op.
-	additive := []string{
-		`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
-	}
-	for _, s := range additive {
-		if _, err := conn.Exec(s); err != nil {
-			if !strings.Contains(err.Error(), "duplicate column") {
-				return err
-			}
 		}
 	}
 	return nil

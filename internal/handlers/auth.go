@@ -7,10 +7,21 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/hpktechnology/workshop-claude-todo-list/backend/internal/auth"
 	"github.com/hpktechnology/workshop-claude-todo-list/backend/internal/models"
 )
+
+// pgUniqueViolation is the SQLSTATE for a unique-constraint failure. We check
+// this code explicitly rather than scraping the message text — Postgres error
+// messages are localised and stable codes are the contract.
+const pgUniqueViolation = "23505"
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation
+}
 
 type AuthHandler struct {
 	DB        *sql.DB
@@ -60,16 +71,18 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		role = models.RoleAdmin
 	}
 
-	res, err := tx.Exec(`INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)`, in.Email, hash, role)
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
+	var id int64
+	if err := tx.QueryRow(
+		`INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3) RETURNING id`,
+		in.Email, hash, role,
+	).Scan(&id); err != nil {
+		if isUniqueViolation(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "email already registered"})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not create user"})
 		return
 	}
-	id, _ := res.LastInsertId()
 	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not commit tx"})
 		return
@@ -99,7 +112,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		hash string
 		role string
 	)
-	err := h.DB.QueryRow(`SELECT id, password_hash, role FROM users WHERE email = ?`, in.Email).Scan(&id, &hash, &role)
+	err := h.DB.QueryRow(`SELECT id, password_hash, role FROM users WHERE email = $1`, in.Email).Scan(&id, &hash, &role)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !auth.CheckPassword(hash, in.Password)) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
