@@ -189,7 +189,7 @@ func TestAdmin_DeleteUserCascades(t *testing.T) {
 
 	// Target's boards should be gone (cascade).
 	var count int
-	if err := conn.QueryRow(`SELECT COUNT(*) FROM boards WHERE user_id = ?`, targetID).Scan(&count); err != nil {
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM boards WHERE user_id = $1`, targetID).Scan(&count); err != nil {
 		t.Fatalf("count boards: %v", err)
 	}
 	if count != 0 {
